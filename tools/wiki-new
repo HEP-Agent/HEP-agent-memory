@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Create a page from a template with dates prefilled.
+# Usage: tools/wiki-new <source|entity|concept|question> <slug> ["Title"]
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
+kind=${1:?kind}; slug=${2:?slug}; title=${3:-$slug}
+case "$kind" in
+  source) dir=wiki/sources;; entity) dir=wiki/entities;;
+  concept) dir=wiki/concepts;; question) dir=wiki/questions;;
+  *) echo "kind must be source|entity|concept|question"; exit 1;;
+esac
+out="$dir/$slug.md"
+[ -e "$out" ] && { echo "exists: $out"; exit 1; }
+today=$(date +%Y-%m-%d)
+sed -e "s/^title:.*/title: $title/" \
+    -e "s/^created:.*/created: $today/" \
+    -e "s/^updated:.*/updated: $today/" \
+    "wiki/_templates/$kind.md" > "$out"
+echo "$out"

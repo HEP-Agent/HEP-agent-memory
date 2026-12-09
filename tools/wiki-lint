@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Mechanical health check over wiki/. Judgment calls are the LLM's job.
+set -uo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+pages=$(find wiki -name '*.md' -not -path 'wiki/_templates/*' | sort)
+slugs=$(printf '%s\n' "$pages" | xargs -r -n1 basename | sed 's/\.md$//' | sort -u)
+links=$(grep -rhoE '\[\[[^]|#]+' wiki --include='*.md' --exclude-dir=_templates 2>/dev/null \
+        | sed 's/^\[\[//' | sed 's/[[:space:]]*$//' | sort -u)
+# playbook entries are addressable as [[P-NNN]] -> "### P-NNN" inside wiki/playbook.md
+pbids=$(grep -oE '^### P-[0-9]+' wiki/playbook.md 2>/dev/null | awk '{print $2}' | sort -u)
+slugs=$(printf '%s\n%s\n' "$slugs" "$pbids" | grep . | sort -u)
+
+echo "== pages: $(printf '%s\n' "$pages" | grep -c . ) | links: $(printf '%s\n' "$links" | grep -c .)"
+
+echo
+echo "== broken links (target page does not exist)"
+comm -23 <(printf '%s\n' "$links" | grep . ) <(printf '%s\n' "$slugs") | sed 's/^/  [[/;s/$/]]/' || true
+
+echo
+echo "== orphans (no inbound [[link]] from any other page)"
+for p in $pages; do
+  s=$(basename "$p" .md)
+  case "$s" in index|log|overview|synthesis) continue;; esac
+  c=$(grep -rl "\[\[$s\(\]\||\)" wiki --include='*.md' --exclude-dir=_templates 2>/dev/null | grep -v "^$p$" | wc -l)
+  [ "$c" -eq 0 ] && echo "  $p"
+done
+
+echo
+echo "== missing/blank frontmatter fields"
+for p in $pages; do
+  head -1 "$p" | grep -q '^---$' || { echo "  $p: no frontmatter"; continue; }
+  for k in title type updated; do
+    grep -qE "^$k: *\S" "$p" || echo "  $p: $k empty"
+  done
+done
+
+echo
+echo "== stale (updated: older than 90d)"
+cut=$(date -d '90 days ago' +%Y-%m-%d 2>/dev/null || echo 0000-00-00)
+for p in $pages; do
+  d=$(grep -m1 '^updated:' "$p" | awk '{print $2}')
+  [ -n "${d:-}" ] && [ "$d" \< "$cut" ] && echo "  $p ($d)"
+done
+
+echo
+echo "== figure coverage on source pages"
+# A source page declares its figure-asset prefix as `assets:` in frontmatter; figures live
+# at raw/assets/<prefix>-figN.png, one cropped figure per file. Missing images mean the
+# figures were lost at extraction; a missing ## Figures section means nobody looked.
+for p in wiki/sources/*.md; do
+  [ -e "$p" ] || continue
+  r=$(grep -m1 '^raw:' "$p" | sed 's/^raw: *//')
+  [ -n "${r:-}" ] || { echo "  $p: no raw: field"; continue; }
+  [ -e "$r" ] || { echo "  $p: raw: -> $r (missing on disk)"; continue; }
+  [ -f "$r" ] || continue          # a raw source can be a directory (a code drop)
+  if grep -qa -e '^extraction:.*[Pp][Dd][Ff]' -e '^===== PAGE ' "$r"; then
+    pref=$(grep -m1 '^assets:' "$p" | sed 's/^assets: *//')
+    if [ -z "${pref:-}" ]; then
+      echo "  $p: PDF-derived but no assets: prefix in frontmatter"
+    else
+      n=$(ls raw/assets/"$pref"-fig*.png 2>/dev/null | wc -l)
+      [ "$n" -eq 0 ] && echo "  $p: PDF-derived, no raw/assets/$pref-fig*.png (run tools/wiki-ingest-pdf --assets-only --prefix $pref)"
+    fi
+  fi
+  grep -q '^## Figures' "$p" || echo "  $p: no ## Figures section"
+  awk '/^## Notable data/{f=1;next} /^## /{f=0} f&&/^\|/{n++} END{exit !(n>2)}' "$p" \
+    || echo "  $p: ## Notable data table is empty"
+done
+
+echo
+echo "== figure traceability (every image -> exactly one source; every figure -> a real row)"
+# Assets are named <prefix>-figN.png and the prefix is a source page's `assets:` value.
+# Three failures matter: an image no source claims; a figure with no row on its page; and a
+# row whose caption column is a dash, which tells a reader nothing the filename didn't.
+prefixes=$(grep -h '^assets:' wiki/sources/*.md 2>/dev/null | sed 's/^assets: *//' | sort -u)
+for f in raw/assets/*; do
+  [ -e "$f" ] || continue
+  b=$(basename "$f")
+  case "$b" in *-fig[0-9]*.png) ;; *) echo "  $b: not named <prefix>-figN.png"; continue;; esac
+  pre=${b%-fig*}
+  printf '%s\n' "$prefixes" | grep -qx "$pre" || echo "  $b: prefix '$pre' claimed by no source"
+done
+for p in wiki/sources/*.md; do
+  pre=$(grep -m1 '^assets:' "$p" | sed 's/^assets: *//')
+  [ -n "${pre:-}" ] || continue
+  sec=$(awk '/^## Figures/{f=1} f&&/^## /&&!/^## Figures/{exit} f' "$p")
+  for f in raw/assets/"$pre"-fig*.png; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f" .png); n=${n##*-fig}
+    row=$(printf '%s\n' "$sec" | grep -m1 "^| *$n *|")
+    if [ -z "$row" ]; then
+      echo "  $(basename "$p"): figure $n has no row in ## Figures"
+    else
+      printf '%s\n' "$row" | grep -qF "$(basename "$f")" \
+        || echo "  $(basename "$p"): figure $n's row does not name $(basename "$f")"
+      # NB: not `tr -d ' -—'` — that is a byte RANGE from space upward and deletes
+      # nearly all ASCII, which made this check fire on every row.
+      # escaped pipes inside a cell (\| in a formula) must not be treated as separators
+      shows=$(printf '%s\n' "$row" | sed 's/\\|/@/g' | awk -F'|' '{print $4}' | sed 's/[ –—-]//g')
+      [ ${#shows} -lt 12 ] && echo "  $(basename "$p"): figure $n has no caption in its row"
+    fi
+  done
+done
+
+echo
+echo "== figures cropped but never read (standing backlog)"
+# Ingest step 1 says view every figure, but nothing enforced it, so "not yet read"
+# rows used to accumulate silently and pass every check. Count them out loud.
+total_unread=0
+for p in wiki/sources/*.md; do
+  sec=$(awk '/^## Figures/{f=1} f&&/^## /&&!/^## Figures/{exit} f' "$p")
+  n=$(printf '%s\n' "$sec" | grep -c 'not yet read' || true)
+  if [ "${n:-0}" -gt 0 ]; then
+    echo "  $(basename "$p"): $n unread"
+    total_unread=$((total_unread + n))
+  fi
+done
+[ "$total_unread" -eq 0 ] && echo "  none — every figure on every source page has been read"
+
+echo
+echo "== raw files that plain grep reads as binary (control chars; -a needed)"
+for f in raw/*.md; do
+  [ -e "$f" ] || continue
+  LC_ALL=C grep -qP '[\x00-\x08\x0B\x0C\x0E-\x1F]' "$f" 2>/dev/null \
+    && echo "  $f (raw/ is immutable — do not clean it; tools/wiki-ingest-pdf strips these on new ingests)"
+done
+
+echo
+echo "== raw sources not yet ingested"
+for f in raw/*.md raw/*.txt raw/*.pdf; do
+  [ -e "$f" ] || continue
+  case "$f" in raw/README.md) continue;; esac
+  grep -rqF "$(basename "$f")" wiki --include='*.md' || echo "  $f"
+done
+
+echo
+echo "== derived tables (raw/*.tsv: header, raw file exists + unchanged, every row re-parses exactly)"
+for f in raw/*.tsv; do
+  [ -e "$f" ] || continue
+  python3 tools/wiki-extract-tables --check "$f" | sed 's/^/  /'
+  grep -rqF "$(basename "$f")" wiki/sources --include='*.md' \
+    || echo "  $f: not referenced by any wiki/sources page (link it from data: and Not extracted)"
+done
+
+# ---------------------------------------------------------------- episodic layer
+echo
+echo "== EPISODIC LAYER"
+
+echo
+echo "-- episodes whose artifacts/ path is missing on disk"
+for p in wiki/episodes/*.md; do
+  [ -e "$p" ] || continue
+  a=$(grep -m1 '^artifacts:' "$p" | sed 's/^artifacts: *//')
+  [ -n "${a:-}" ] && [ ! -e "$a" ] && echo "  $p -> $a"
+done
+
+echo
+echo "-- episodes with no deltas emitted (a run that taught nothing is suspicious)"
+for p in wiki/episodes/*.md; do
+  [ -e "$p" ] || continue
+  grep -q '^## Deltas emitted' "$p" || { echo "  $p: no Deltas section"; continue; }
+  awk '/^## Deltas emitted/{f=1;next} /^## /{f=0} f&&/\| *(ADD|EDIT|UPVOTE|DOWNVOTE|SUPERSEDE)/{n++} END{exit !(n>0)}' "$p" \
+    || echo "  $p: Deltas section is empty"
+done
+
+echo
+echo "-- episodes missing a required frontmatter field"
+for p in wiki/episodes/*.md; do
+  [ -e "$p" ] || continue
+  for k in task run mode artifacts heads outcome verified_by; do
+    grep -qE "^$k: *\S" "$p" || echo "  $p: $k empty"
+  done
+done
+
+echo
+echo "-- recipes with no lineage field or no episode provenance"
+for p in wiki/recipes/*/*.md; do
+  [ -e "$p" ] || continue
+  grep -qE '^parent: *\S' "$p" || echo "  $p: parent missing (use 'null' for a root)"
+  grep -qE '^episode: *\S' "$p" || echo "  $p: episode provenance missing"
+done
+
+echo
+echo "-- FIREWALL: measured results leaking into the playbook (must be empty)"
+if [ -e wiki/playbook.md ]; then
+  grep -nE '^(action|why): .*[0-9]+\.[0-9]{3,}' wiki/playbook.md | sed 's/^/  /'
+  grep -nE '^(action|why): .*(sigma|Delta_?D|purity|significance|accuracy) *[=:] *[0-9]' wiki/playbook.md | sed 's/^/  /'
+fi
+
+echo
+echo "-- playbook entries at count <= 0 (ExpeL decay: must be removed)"
+[ -e wiki/playbook.md ] && awk '/^### P-/{id=$2} /^count:/{if ($2+0<=0) print "  "id" (count "$2")"}' wiki/playbook.md
+
+echo
+echo "-- playbook entries with no episode provenance"
+[ -e wiki/playbook.md ] && awk '/^### P-/{id=$2; seen=0} /^from:/{if ($0 !~ /\[\[/) print "  "id}' wiki/playbook.md
+
+echo
+echo "-- playbook entries never fired since being added (write-precision watch)"
+[ -e wiki/playbook.md ] && awk '/^### P-/{id=$2} /^from:/{if ($0 !~ /UPVOTE|DOWNVOTE|EDIT/) print "  "id}' wiki/playbook.md
+
+echo
+echo "-- stale recall: episode read a wiki commit older than the current HEAD"
+head_sha=$(git rev-parse --short HEAD 2>/dev/null || echo unavailable)
+for p in wiki/episodes/*.md; do
+  [ -e "$p" ] || continue
+  w=$(awk '/^  wiki:/{print $2; exit}' "$p")
+  [ -n "${w:-}" ] && [ "$w" != "$head_sha" ] && [ "$w" != unrecorded ] && [ "$w" != unavailable ] \
+    && echo "  $(basename "$p"): read $w, HEAD is $head_sha"
+done
+
+echo
+echo "== RETRIEVAL LAYER"
+
+echo
+echo "-- pages with no lead sentence after the # H1 (invisible in wiki-context --digest)"
+# The digest is how a consumer chooses what to open without opening it. A page whose first
+# body line is a heading, a table or blank is present in the corpus and unreadable at
+# choosing time — the same failure as not being in the corpus at all.
+for p in $(git ls-files 'wiki/*.md' 2>/dev/null | grep -v '_templates'); do
+  case "$p" in wiki/index.md|wiki/log.md) continue ;; esac
+  lead=$(awk 'f && NF && !/^#/ && !/^---/ && !/^\|/ {print; exit} /^# /{f=1}' "$p")
+  [ -n "$lead" ] || echo "  $p"
+done
+
+echo
+echo "-- slots whose terms match nothing in the corpus (dead query vocabulary)"
+if [ -e tools/retrieval-slots.tsv ]; then
+  grep -v '^#' tools/retrieval-slots.tsv | sed '/^[[:space:]]*$/d' | while IFS=$'\t' read -r slot rest; do
+    hit=0
+    for t in $(printf '%s' "$rest" | tr '\t' '\n'); do
+      grep -rqila -- "$t" wiki --include='*.md' 2>/dev/null && { hit=1; break; }
+    done
+    [ "$hit" = 1 ] || echo "  $slot — no term matches any page; the slot is dead or the corpus has a gap"
+  done
+fi
+
+echo
+echo "(orphans, contradictions, and gaps still need the LLM's read)"

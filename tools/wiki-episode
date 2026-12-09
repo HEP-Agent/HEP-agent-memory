@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Create an episode or recipe page from a template, dates prefilled.
+# Usage: tools/wiki-episode episode <slug> ["Title"]
+#        tools/wiki-episode recipe <task> <id> ["Title"]
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
+kind=${1:?kind: episode|recipe}
+today=$(date +%Y-%m-%d)
+case "$kind" in
+  episode)
+    slug=${2:?slug}; title=${3:-$slug}
+    out="wiki/episodes/$slug.md" ;;
+  recipe)
+    task=${2:?task}; slug=${3:?id}; title=${4:-$slug}
+    mkdir -p "wiki/recipes/$task"
+    out="wiki/recipes/$task/$slug.md" ;;
+  *) echo "kind must be episode|recipe"; exit 1 ;;
+esac
+[ -e "$out" ] && { echo "exists: $out"; exit 1; }
+sed -e "s/^title:.*/title: $title/" \
+    -e "s/^created:.*/created: $today/" \
+    -e "s/^updated:.*/updated: $today/" \
+    -e "s/^date:.*/date: $today/" \
+    "wiki/_templates/$kind.md" > "$out"
+[ "$kind" = recipe ] && sed -i "s/^task:.*/task: $task/;s/^id:.*/id: $slug/" "$out"
+echo "$out"

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Apply a reflector's vote operators to wiki/playbook.md and enforce the decay rule.
+#   tools/playbook-apply upvote   P-014 <episode-slug>
+#   tools/playbook-apply downvote P-014 <episode-slug>
+#   tools/playbook-apply audit
+# ADD and EDIT are prose operations — the reflector writes those itself, then runs
+# `audit`. This tool owns only the count arithmetic, because that is the part that
+# must not be done by an LLM eyeballing a number.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
+PB=wiki/playbook.md
+op=${1:?op: upvote|downvote|audit}
+
+count_of() { grep -A20 "^### $1 " "$PB" | grep -m1 '^count:' | awk '{print $2}'; }
+
+bump() {
+  id=$1; delta=$2; ep=${3:-}
+  cur=$(count_of "$id"); [ -n "$cur" ] || { echo "no such entry: $id"; exit 1; }
+  new=$(( cur + delta ))
+  awk -v id="$id" -v new="$new" '
+    $0 ~ "^### "id" " {inb=1}
+    inb && /^count:/ {sub(/count:.*/, "count:   " new); inb=0}
+    {print}' "$PB" > "$PB.tmp" && mv "$PB.tmp" "$PB"
+  echo "$id: $cur -> $new${ep:+  (by $ep)}"
+  [ "$new" -le 0 ] && echo "  !! count <= 0 — entry is due for removal (ExpeL decay rule)"
+  return 0
+}
+
+case "$op" in
+  upvote)   bump "${2:?id}" 1  "${3:-}" ;;
+  downvote) bump "${2:?id}" -1 "${3:-}" ;;
+  audit)
+    echo "== entries at count <= 0 (must be removed)"
+    awk '/^### P-/{id=$2} /^count:/{if ($2+0<=0) print "  "id" (count "$2")"}' "$PB"
+    echo
+    echo "== firewall: numeric physics results in playbook (must be empty)"
+    # a rule may cite a config knob; it may not carry a measured result
+    grep -nE '^(action|why):.*[0-9]+\.[0-9]{3,}' "$PB" | sed 's/^/  /' || true
+    grep -nE '^(action|why):.*(sigma|Delta_?D|ΔD|purity|significance) *[=:] *[0-9]' "$PB" | sed 's/^/  /' || true
+    echo
+    echo "== entries never fired"
+    awk '/^### P-/{id=$0} /^count:/{c=$2} /^from:/{if ($0 !~ /UPVOTE|DOWNVOTE|EDIT/) print "  "id}' "$PB"
+    ;;
+  *) echo "op must be upvote|downvote|audit"; exit 1 ;;
+esac

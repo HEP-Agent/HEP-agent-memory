@@ -1,0 +1,14 @@
+# Decision slots — the query axes a consuming agent must cover, one search each.
+# Format: slot <TAB> search terms (passed to wiki-search, which is OR).
+# Curated by the wiki, not by the consumer. Add a slot when a consumer's plan
+# schema grows a field the wiki can speak to; add terms when a search misses.
+observable	observable	definition	convention	formula	estimator	notation	sign
+selection	selection	acceptance	fiducial	cut	cutflow	efficiency	eta	pT	mass window	region
+method	unfolding	regularisation	iterations	response	closure	bias	tagger	classifier	fit
+conventions	basis	helicity	frame	kappa	trace	transpose	slot	ordering	units	weight
+calibration	calibration	systematic	uncertainty	correlated	nuisance	statistical	bootstrap
+inputs	dataset	parquet	split	train	validation	test	truth	label	schema	metadata
+model	checkpoint	pretrained	head	fine-tune	learning rate	freeze	epoch	architecture
+compute	GPU	node	wall time	batch size	A100	memory	container	image	Slurm
+pitfalls	defect	bug	pitfall	known issue	contradiction	gap	fails	silently	guard	hard-coded
+benchmark	benchmark	reference	published	comparison	target	baseline	reported

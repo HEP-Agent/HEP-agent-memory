@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Naive search over wiki/ + raw/. A page matches if it contains ANY term (OR).
+# Ranked by distinct terms matched, then total hits — so the pages that would
+# have satisfied an AND still sort to the top, but a page matching only one term
+# is never hidden. Recall first: a silently dropped page reads as "not in the
+# wiki", which is the one failure mode this tool must not have.
+#
+# Usage: tools/wiki-search [--scope FILE] "agent" "eval"
+#
+# --scope FILE restricts the wiki/ side of the search to the paths listed in FILE, one per
+# line — the manifest `wiki-context --manifest` emits. Consuming agents must pass it: it is
+# what makes the mode gate mechanical instead of advisory, so a forbidden layer cannot
+# surface as a search hit. raw/ is always searched; it is source material, outside the gate.
+# Without --scope the search covers all of wiki/ — the right default for the agent that
+# maintains this repo, and the wrong one for anything planning a run.
+set -uo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
+
+SCOPE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --scope) SCOPE="${2:-}"; shift 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -ge 1 ] || { echo "usage: wiki-search [--scope FILE] <term> [term...]"; exit 1; }
+[ -z "$SCOPE" ] || [ -f "$SCOPE" ] || { echo "wiki-search: --scope file not found: $SCOPE" >&2; exit 1; }
+terms=("$@")
+
+if [ -n "$SCOPE" ]; then
+  scoped=$(grep -v '^[[:space:]]*$' "$SCOPE")
+  files=$(for t in "${terms[@]}"; do
+    printf '%s\n' "$scoped" | tr '\n' '\0' | xargs -0 -r grep -ila -- "$t" 2>/dev/null || true
+    grep -rila -- "$t" raw --include='*.md' 2>/dev/null || true
+  done | sort -u)
+else
+  files=$(for t in "${terms[@]}"; do
+    grep -rila -- "$t" wiki raw --include='*.md' 2>/dev/null || true
+  done | sort -u)
+fi
+[ -n "$files" ] || { echo "no matches"; exit 0; }
+
+printf '%s\n' "$files" | while read -r f; do
+  hits=0; matched=0
+  for t in "${terms[@]}"; do
+    c=$(grep -ica -- "$t" "$f")
+    hits=$(( hits + c ))
+    [ "$c" -gt 0 ] && matched=$(( matched + 1 ))
+  done
+  printf '%s\t%s\t%s\n' "$matched" "$hits" "$f"
+done | sort -t$'\t' -k1,1nr -k2,2nr | while IFS=$'\t' read -r matched hits f; do
+  echo "=== $f ($hits hits, $matched/${#terms[@]} terms)"
+  for t in "${terms[@]}"; do
+    grep -ina --color=never -m2 -- "$t" "$f" | sed 's/^/    /'
+  done
+done

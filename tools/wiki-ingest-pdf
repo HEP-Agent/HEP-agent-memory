@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# Extract a PDF source into raw/ WITH its figures, so an ingest can never
+# silently lose a figure's numeric content.
+#
+# Writes (human-owned raw/ layer — run this yourself, the LLM must not):
+#   raw/<slug>.md              text layer, page markers, figure image markers
+#   raw/assets/<prefix>-figN.png   ONE CROPPED FIGURE PER FILE
+#
+# Usage: tools/wiki-ingest-pdf <file.pdf> <slug> [--prefix NAME] [--dpi N] [--assets-only] [--tables LAYOUT]
+#   tools/wiki-ingest-pdf ~/Downloads/2601.17126.pdf 2026-01-hsu-evenet-foundation-model \
+#       --prefix evenet-2026
+#
+# --prefix sets the asset base name and should be the SHORT source name, matching the
+#   established convention: atlas-higgs-2022-fig1.png, evenet-2026-fig2.png. Defaults to
+#   the slug, which is usually too long — pass it.
+# --assets-only renders the figures and nothing else, leaving raw/<slug>.md untouched.
+#   Use it to backfill a source that was ingested text-only: raw/ is immutable, so an
+#   already-ingested text layer is never rewritten, only its figures are added beside it.
+# --tables LAYOUT then runs tools/wiki-extract-tables on raw/<slug>.md with that layout,
+#   writing derived raw/<slug>.<block>.tsv companions (see CLAUDE.md, Ingest step 0b).
+#   Opt-in because generic PDF table detection corrupts stacked uncertainties; each layout
+#   is a parser in wiki-extract-tables. Without the flag, the tool only reports how many
+#   "TABLE N." captions the text contains, so numeric tables are not missed silently.
+#   For a source already in raw/, skip this tool and run wiki-extract-tables directly.
+#
+# Requires PyMuPDF. On Perlmutter:
+#   module load python && python3 -m pip install --user pymupdf
+# Load the unversioned default, not a dated tag: NERSC retires tags (python/3.13-26.8.0
+# vanished by 2026-11-30). The --user site is per Python minor version, so a default
+# that moves to a new minor version needs the pip install re-run once.
+# The system python3 (3.6) has neither pip nor PyMuPDF.
+#
+# Figures are located by caption, then cropped to the artwork above the caption —
+# not page screenshots. Vector art is rendered, so this works on plots with no
+# embedded bitmap, which is most physics figures.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
+
+[ $# -ge 2 ] || { echo "usage: wiki-ingest-pdf <file.pdf> <slug> [--prefix NAME] [--dpi N] [--assets-only] [--tables LAYOUT]"; exit 1; }
+PDF="$1"; SLUG="$2"; shift 2
+DPI=300
+PREFIX=""
+ASSETS_ONLY=0
+TABLES=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dpi) DPI="$2"; shift 2;;
+    --prefix) PREFIX="$2"; shift 2;;
+    --assets-only) ASSETS_ONLY=1; shift;;
+    --tables) TABLES="$2"; shift 2;;
+    *) echo "unknown arg: $1"; exit 1;;
+  esac
+done
+[ -n "$PREFIX" ] || PREFIX="$SLUG"
+
+[ -f "$PDF" ] || { echo "no such file: $PDF"; exit 1; }
+if [ -e "raw/$SLUG.md" ] && [ "$ASSETS_ONLY" -eq 0 ]; then
+  echo "raw/$SLUG.md already exists — raw/ is immutable. Use --assets-only to add just"
+  echo "its figures alongside it, or pick another slug."
+  exit 1
+fi
+
+python3 - "$PDF" "$SLUG" "$DPI" "$ASSETS_ONLY" "$PREFIX" <<'PY'
+import os, re, sys, unicodedata
+
+pdf_path, slug, dpi = sys.argv[1], sys.argv[2], int(sys.argv[3])
+assets_only = sys.argv[4] == "1"
+prefix = sys.argv[5]
+
+try:
+    import pymupdf as fitz
+except ImportError:
+    try:
+        import fitz  # PyMuPDF < 1.24 import name
+    except ImportError:
+        sys.exit("PyMuPDF not found. On Perlmutter:\n"
+                 "  module load python\n"
+                 "  python3 -m pip install --user pymupdf")
+
+os.makedirs("raw/assets", exist_ok=True)
+doc = fitz.open(pdf_path)
+
+# Caption forms seen in HEP PDFs: "Figure 2:", "FIG. 2.", "Fig. 2:"
+CAPTION = re.compile(r'^\s*(?:Figure|FIG\.?|Fig\.?)\s*(\d+)\s*[.:]')
+# Same pattern for scanning a whole page's text: ^ must anchor at every line, not just the page start.
+CAPTION_ML = re.compile(CAPTION.pattern, re.M)
+
+
+def clean(text):
+    """Strip control characters that make the file read as binary to grep/file(1).
+
+    The 2026-01 EveNet ingest produced a raw file that plain `grep` silently
+    returns zero matches on. Keep newlines and tabs, drop the rest.
+    """
+    return "".join(
+        ch for ch in text
+        if ch in "\n\t" or not unicodedata.category(ch).startswith("C")
+    )
+
+
+SETEXT = re.compile(r'^( {0,3})([=-]+[ \t]*)$', re.M)
+
+
+def escape_setext(text):
+    """Escape lines that are only '=' or '-' so Markdown does not read them as
+    setext heading underlines.
+
+    A display equation split by the text layer leaves a lone '=' on its own
+    line, which turns the whole preceding paragraph into an H1 (page 19 of
+    raw/2024-04-atlas-same-sign-ww-jj.md rendered that way).
+    """
+    return SETEXT.sub(r'\1\\\2', text)
+
+
+def caption_rects(page):
+    """[(fignum, rect)] for captions on this page, each grown over its wrapped lines.
+
+    PyMuPDF splits a wrapped caption into one block per line, so the block that
+    *starts* "Figure 5:" can be a short first line. Using that fragment's width to
+    decide whether a figure is full-width or single-column misreads full-width
+    figures as narrow and clips the crop to the first line's width — which silently
+    amputated panel (b) of a two-panel figure. Union the caption's own lines first.
+    """
+    blocks = sorted(page.get_text("blocks"), key=lambda b: (b[1], b[0]))
+    out = []
+    for i, b in enumerate(blocks):
+        m = CAPTION.match(b[4])
+        if not m:
+            continue
+        r = fitz.Rect(b[0], b[1], b[2], b[3])
+        for nb in blocks[i + 1:]:
+            nr = fitz.Rect(nb[0], nb[1], nb[2], nb[3])
+            if nr.y0 - r.y1 > 8:          # paragraph break: caption has ended
+                break
+            if CAPTION.match(nb[4]):      # the next figure's caption
+                break
+            # Same column? Require real horizontal overlap, not a fixed tolerance:
+            # a two-column gutter can be under 24pt, so a slack test lets the
+            # neighbouring column's caption in and the crop then spans both.
+            ov = min(nr.x1, r.x1) - max(nr.x0, r.x0)
+            if ov < 0.5 * min(nr.width, r.width):
+                continue
+            r |= nr
+        out.append((int(m.group(1)), r))
+    return out
+
+
+def elements(page):
+    """Everything drawable: vector drawings, raster images, text blocks.
+
+    Axis tick labels are text, so text blocks belong here — a crop built from
+    drawings alone amputates the axes.
+    """
+    els = []
+    pr = page.rect
+    for d in page.get_drawings():
+        els.append(fitz.Rect(d["rect"]))
+    for img in page.get_images(full=True):
+        for r in page.get_image_rects(img[0]):
+            els.append(fitz.Rect(r))
+    for b in page.get_text("blocks"):
+        r = fitz.Rect(b[0], b[1], b[2], b[3])
+        # drop running heads / page numbers: short text hugging the top or bottom margin
+        near_edge = r.y1 < pr.y0 + 0.06 * pr.height or r.y0 > pr.y1 - 0.06 * pr.height
+        if near_edge and len(b[4].strip()) < 90:
+            continue
+        els.append(r)
+    return [e for e in els if e.is_valid and not e.is_empty
+            and e.width < pr.width * 1.01 and e.height < pr.height * 1.01]
+
+
+def artwork(page):
+    """Drawings and raster images only — no text blocks.
+
+    Used to decide whether a crop lost a panel. Text is the wrong evidence there:
+    in a two-column paper the neighbouring column's body text sits on the same rows
+    as a single-column figure, so including it flags every such figure. A panel that
+    was really cut off is vector art or a bitmap, not prose.
+    """
+    els = []
+    pr = page.rect
+    for d in page.get_drawings():
+        els.append(fitz.Rect(d["rect"]))
+    for img in page.get_images(full=True):
+        for r in page.get_image_rects(img[0]):
+            els.append(fitz.Rect(r))
+    return [e for e in els if e.is_valid and not e.is_empty
+            and e.width < pr.width * 1.01 and e.height < pr.height * 1.01]
+
+
+_BODY = {}
+def body_font(doc):
+    """(font, size) carrying the most characters in the document — the body text."""
+    key = id(doc)
+    if key not in _BODY:
+        c = {}
+        for pg in doc:
+            for b in pg.get_text("dict")["blocks"]:
+                for l in b.get("lines", []):
+                    for sp in l["spans"]:
+                        k = (sp["font"], round(sp["size"], 1))
+                        c[k] = c.get(k, 0) + len(sp["text"])
+        _BODY[key] = max(c, key=c.get) if c else (None, 0)
+    return _BODY[key]
+
+
+def is_prose(block, body):
+    spans = [sp for l in block.get("lines", []) for sp in l["spans"]]
+    text = " ".join(sp["text"] for sp in spans)
+    if len(text.split()) < 20:
+        return False
+    chars = sum(len(sp["text"]) for sp in spans) or 1
+    in_body = sum(len(sp["text"]) for sp in spans
+                  if sp["font"] == body[0] and abs(sp["size"] - body[1]) <= 0.5)
+    lines = [" ".join(sp["text"] for sp in l["spans"]) for l in block.get("lines", [])]
+    long_lines = sum(map(len, lines)) / max(len(lines), 1) >= 70
+    return in_body / chars >= 0.6 or long_lines
+
+
+
+def figure_rect(page, cap_rect, all_caps, gap=26):
+    """Grow a cluster of artwork upward from just above the caption."""
+    pr = page.rect
+    # A short caption is not evidence of a single-column figure: on a single-column page
+    # a one-line caption ("Figure 1: ... (a) X and (b) Y states.") is narrower than its
+    # artwork, and clipping to it cut panel (b) off atlas-hpm-vbf-2024-fig1. The column
+    # restriction only means something when the page's prose actually runs in two columns.
+    prose_w = [fitz.Rect(b["bbox"]).width for b in page.get_text("dict")["blocks"]
+               if b.get("type") == 0 and is_prose(b, body_font(page.parent))]
+    one_column_page = any(w > 0.55 * pr.width for w in prose_w)
+    full_width = one_column_page or cap_rect.width > 0.62 * pr.width
+    col = (cap_rect.x0, cap_rect.x1)
+    cands = []
+    for e in elements(page):
+        if e.y1 > cap_rect.y0 + 2:                       # must sit above the caption
+            continue
+        if any(e.intersects(c) for _, c in all_caps):    # not another figure's caption
+            continue
+        if not full_width:
+            # single-column figure: the element must sit INSIDE the caption's column.
+            # Testing mere overlap is not enough — one element spanning both columns
+            # (a full-width rule or background path) drags the box across the gutter.
+            if e.x0 < col[0] - 24 or e.x1 > col[1] + 24:
+                continue
+        cands.append(e)
+    if not cands:
+        return None
+    cands.sort(key=lambda r: r.y1, reverse=True)
+    # Body prose directly above a figure can sit inside `gap` of its topmost label
+    # (Feynman-diagram vertex labels are text blocks), and the crop then swallows
+    # the paragraph — this happened to atlas-ssww-2024-fig1. A block of prose is
+    # the figure's upper boundary, whatever the gap.
+    # Prose = set in the document's body font, not merely many words: a plot legend
+    # has 20+ words too. Line length alone fails in two-column papers (~50 chars/line
+    # in severi-2022, below any cutoff that also spares ATLAS legends), so the primary
+    # test is font name + size against the body font; long lines remain a fallback.
+    prose = [fitz.Rect(b["bbox"]) for b in page.get_text("dict")["blocks"]
+             if b.get("type") == 0 and is_prose(b, body_font(page.parent))]
+    box = fitz.Rect(cands[0])
+    for e in cands[1:]:
+        if box.y0 - e.y1 > gap:                          # vertical break -> top of figure
+            break
+        if any((e & r).get_area() >= 0.8 * e.get_area() for r in prose if e.intersects(r)):
+            break
+        box |= e
+    if not full_width:
+        box.x0 = max(box.x0, col[0] - 24)
+        box.x1 = min(box.x1, col[1] + 24)
+    return box
+
+
+pages = [escape_setext(clean(p.get_text())) for p in doc]
+
+# figure number -> page index of the page carrying its caption
+fig_page, fig_file, failed, suspect = {}, {}, [], []
+for i, page in enumerate(doc):
+    caps = caption_rects(page)
+    for fig, cap in caps:
+        if fig in fig_page:
+            continue
+        fig_page[fig] = i
+        r = figure_rect(page, cap, caps)
+        out = f"raw/assets/{prefix}-fig{fig}.png"
+        if r is None or r.width < 20 or r.height < 20:
+            failed.append(fig)
+            continue
+        pad = 6
+        r = fitz.Rect(r.x0 - pad, r.y0 - pad, r.x1 + pad, r.y1 + pad) & page.rect
+        page.get_pixmap(dpi=dpi, clip=r).save(out)
+        fig_file[fig] = out
+        flag = ""
+        # Did the column restriction throw away artwork that sits at the same height
+        # as what we kept? Comparing the crop with its own caption's width does NOT
+        # work - a centred plot under a full-width caption is perfectly normal, and
+        # that heuristic flagged 14 verified-complete figures. Compare instead against
+        # the unrestricted content on the same rows: that is what a lost panel is.
+        wide = None
+        for e in artwork(page):
+            if e.y1 > cap.y0 + 2 or e.y1 < r.y0 - 2 or e.y0 > r.y1 + 2:
+                continue
+            if any(e.intersects(c) for _, c in caps):
+                continue
+            wide = e if wide is None else (wide | e)
+        if wide is not None and wide.width > 1.25 * r.width:
+            flag = (f"  !! content spans {int(wide.width)}pt but crop is {int(r.width)}pt"
+                    " - a panel may have been cut")
+            suspect.append(fig)
+        print(f"  Figure {fig} (p{i + 1}) -> {out}  [{int(r.width)}x{int(r.height)}pt]{flag}")
+
+if failed:
+    print(f"\n  !! no artwork located for figure(s): {failed} — crop by hand or raise --dpi")
+if suspect:
+    print(f"  !! possibly clipped: {suspect} — view each before trusting it")
+
+if assets_only:
+    print(f"\n{len(fig_file)} cropped figures in raw/assets/ as {prefix}-figN.png")
+    print(f"raw/{slug}.md left untouched (immutable).")
+    sys.exit(0)
+
+body = []
+for i, text in enumerate(pages):
+    body.append(f"\n===== PAGE {i + 1} =====")
+    marks = []
+    for m in CAPTION_ML.finditer(text):
+        fig = int(m.group(1))
+        if fig in fig_file and fig_page[fig] == i:
+            marks.append((m.start(), fig))
+    cursor, chunks = 0, []
+    for pos, fig in marks:
+        chunks.append(text[cursor:pos])
+        rel = os.path.basename(fig_file[fig])
+        chunks.append(f"\n![Figure {fig}](assets/{rel})\n\n")
+        cursor = pos
+    chunks.append(text[cursor:])
+    body.append("".join(chunks))
+
+figs = ", ".join(str(f) for f in sorted(fig_file))
+header = f"""---
+title:
+authors:
+journal:
+published:
+arxiv:
+url:
+pdf:
+retrieved: {__import__('datetime').date.today().isoformat()}
+license:
+code:
+data:
+assets: {prefix}
+extraction: |
+  Text layer of the PDF ({len(doc)} pages), extracted with PyMuPDF via
+  tools/wiki-ingest-pdf at {dpi} dpi. Control characters stripped; lines of
+  only "=" or "-" backslash-escaped so they do not render as headings.
+  Figures {figs or '(none detected)'} located by caption and cropped to the
+  artwork itself, one file per figure, in raw/assets/{prefix}-figN.png, linked
+  inline above each caption. Read them during ingest and record what you got
+  under `## Figures` on the source page.
+figures_cropped: {len(fig_file)}
+---
+
+# TITLE — fill this in
+
+> Extraction note: body below is the verbatim PDF text layer, so display
+> equations appear broken across lines as the PDF laid them out. Figure images
+> are linked inline; VIEW THEM during ingest, do not rely on the text alone.
+
+"""
+
+with open(f"raw/{slug}.md", "w", encoding="utf-8") as fh:
+    fh.write(header + "\n".join(body) + "\n")
+
+print(f"\nwrote raw/{slug}.md ({len(doc)} pages, {len(fig_file)} figures cropped)")
+print(f"Next: fill the frontmatter, then tell the agent `ingest raw/{slug}.md`")
+PY
+
+# ---- numeric tables: derived TSV companions (opt-in; see --tables above)
+if [ -n "$TABLES" ]; then
+  python3 tools/wiki-extract-tables "raw/$SLUG.md" --layout "$TABLES"
+  for t in raw/"$SLUG".*.tsv; do python3 tools/wiki-extract-tables --check "$t"; done
+  echo "Verify before relying on it: row counts per table, >= 3 spot-checks per table vs raw/$SLUG.md,"
+  echo "and every value the source page quotes (CLAUDE.md, Ingest step 0b)."
+else
+  ncap=$(grep -acE '^(TABLE|Table) [0-9IVXL]+[.:]' "raw/$SLUG.md" || true)
+  if [ "${ncap:-0}" -gt 0 ]; then
+    echo "note: raw/$SLUG.md has $ncap caption-like \"TABLE N.\" line(s). If a consumer may copy values from them,"
+    echo "      add a layout to tools/wiki-extract-tables and run: tools/wiki-extract-tables raw/$SLUG.md --layout <name>"
+  fi
+fi
