@@ -70,29 +70,3 @@ tools/wiki-context --mode independent --task <task-family> --budget 100000
                                                  # retrieval protocol for consuming agents;
                                                  # exit 3 = the wiki is unusable, stop
 ```
-
-## License
-
-The wiki pages, schema and tools are released under the [MIT License](./LICENSE.txt). Files
-under `raw/` are copies of third-party publications and code; they remain under their
-original licences and copyright, and are included for research reference.
-
-## Contributors
-
-- Owen Huang ([@ohuang1999](https://github.com/ohuang1999))
-
-## Citation
-
-If you use this knowledge base, please cite the EveAgent paper:
-
-```bibtex
-@article{Huang:2026xxx,
-    author = "Huang, Owen and others",
-    title = "{Agentic AI for Automated Foundation Model Analysis in HEP}",
-    eprint = "XXXX.XXXXX",
-    archivePrefix = "arXiv",
-    primaryClass = "hep-ex",
-    month = "12",
-    year = "2026"
-}
-```
